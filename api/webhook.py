@@ -2,6 +2,7 @@
 from flask import Flask, request, jsonify
 import requests
 import datetime
+import time
 
 app = Flask(__name__)
 
@@ -186,37 +187,83 @@ def get_all_sectors_snapshot():
     return results
 
 
+def fetch_nse_index(index_name, attempts=2):
+    """Fetch an NSE index's constituents. Raises a clear error instead of returning silently empty data."""
+    hdrs = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Referer": "https://www.nseindia.com/market-data/live-equity-market",
+    }
+    url = "https://www.nseindia.com/api/equity-stockIndices"
+    last_err = None
+    for i in range(attempts):
+        try:
+            session = requests.Session()
+            session.get("https://www.nseindia.com", headers=hdrs, timeout=6)
+            session.get("https://www.nseindia.com/market-data/live-equity-market", headers=hdrs, timeout=6)
+            r = session.get(url, params={"index": index_name}, headers=hdrs, timeout=6)
+            if r.status_code != 200:
+                raise Exception(f"HTTP {r.status_code}")
+            data = r.json().get("data", [])
+            if not data:
+                raise Exception("NSE returned an empty data list")
+            return data
+        except Exception as e:
+            last_err = e
+            time.sleep(1)
+    raise Exception(f"NSE fetch failed for {index_name}: {last_err}")
+
+
 def get_nifty50_data():
-    session = requests.Session()
-    hdrs = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "Referer": "https://www.nseindia.com", "Accept": "application/json"}
-    session.get("https://www.nseindia.com", headers=hdrs, timeout=10)
-    try:
-        r = session.get("https://www.nseindia.com/api/equity-stockIndices?index=NIFTY%2050", headers=hdrs, timeout=10)
-        stocks = r.json().get("data", [])
-        all_stocks = []
-        nifty_change = 0
-        for s in stocks:
-            symbol = s.get("symbol", "")
-            ltp = s.get("lastPrice", 0)
-            change_pct = s.get("pChange", 0)
-            if symbol == "NIFTY 50":
-                nifty_change = change_pct
-                continue
-            all_stocks.append((symbol, ltp, change_pct))
-        advances = sum(1 for _, _, c in all_stocks if c > 0)
-        declines = sum(1 for _, _, c in all_stocks if c < 0)
-        unchanged = len(all_stocks) - advances - declines
-        all_g = sorted([s for s in all_stocks if s[2] > 0], key=lambda x: x[2], reverse=True)
-        all_l = sorted([s for s in all_stocks if s[2] < 0], key=lambda x: x[2])
-        gainers = sorted([s for s in all_stocks if 0 < s[2] < 3], key=lambda x: x[2], reverse=True)
-        losers = sorted([s for s in all_stocks if -3 < s[2] < 0], key=lambda x: x[2])
-        breadth = {"advances": advances, "declines": declines, "unchanged": unchanged,
-                   "total": len(all_stocks), "nifty_change": nifty_change,
-                   "top_gainer": all_g[0] if all_g else None, "top_loser": all_l[0] if all_l else None}
-        return gainers[:5], losers[:5], breadth, all_g[:5], all_l[:5]
-    except Exception as e:
-        print(f"Nifty50 error: {e}")
-        return [], [], {}, [], []
+    stocks = fetch_nse_index("NIFTY 50")
+    all_stocks = []
+    nifty_change = 0
+    for s in stocks:
+        symbol = s.get("symbol", "")
+        ltp = s.get("lastPrice", 0)
+        change_pct = s.get("pChange", 0)
+        if symbol == "NIFTY 50":
+            nifty_change = change_pct
+            continue
+        all_stocks.append((symbol, ltp, change_pct))
+    if not all_stocks:
+        raise Exception("No Nifty 50 stocks in NSE response")
+    advances = sum(1 for _, _, c in all_stocks if c > 0)
+    declines = sum(1 for _, _, c in all_stocks if c < 0)
+    unchanged = len(all_stocks) - advances - declines
+    all_g = sorted([s for s in all_stocks if s[2] > 0], key=lambda x: x[2], reverse=True)
+    all_l = sorted([s for s in all_stocks if s[2] < 0], key=lambda x: x[2])
+    gainers = sorted([s for s in all_stocks if 0 < s[2] < 3], key=lambda x: x[2], reverse=True)
+    losers = sorted([s for s in all_stocks if -3 < s[2] < 0], key=lambda x: x[2])
+    breadth = {"advances": advances, "declines": declines, "unchanged": unchanged,
+               "total": len(all_stocks), "nifty_change": nifty_change,
+               "top_gainer": all_g[0] if all_g else None, "top_loser": all_l[0] if all_l else None}
+    return gainers[:5], losers[:5], breadth, all_g[:5], all_l[:5]
+
+
+def get_nifty50_movers():
+    """Live Nifty 50 movers in the same shape as get_movers(): (gainers, losers, breadth, nifty_change)."""
+    all_stocks = []
+    nifty_change = None
+    for s in fetch_nse_index("NIFTY 50"):
+        symbol = s.get("symbol", "")
+        if symbol == "NIFTY 50":
+            nifty_change = s.get("pChange", 0)
+            continue
+        all_stocks.append((symbol, s.get("lastPrice", 0), s.get("pChange", 0)))
+    if not all_stocks:
+        raise Exception("No Nifty 50 stocks in NSE response")
+    advances = sum(1 for _, _, c in all_stocks if c > 0)
+    declines = sum(1 for _, _, c in all_stocks if c < 0)
+    unchanged = len(all_stocks) - advances - declines
+    all_g = sorted([s for s in all_stocks if s[2] > 0], key=lambda x: x[2], reverse=True)
+    all_l = sorted([s for s in all_stocks if s[2] < 0], key=lambda x: x[2])
+    gainers = sorted([s for s in all_stocks if 0 < s[2] < 3], key=lambda x: x[2], reverse=True)
+    losers = sorted([s for s in all_stocks if -3 < s[2] < 0], key=lambda x: x[2])
+    breadth = {"advances": advances, "declines": declines, "unchanged": unchanged, "total": len(all_stocks),
+               "top_gainer": all_g[0] if all_g else None, "top_loser": all_l[0] if all_l else None}
+    return gainers[:10], losers[:10], breadth, nifty_change
 
 
 def get_verdict(advances, declines):
@@ -256,9 +303,9 @@ def build_sectors_snapshot(sectors_data, date_label):
             f"{lines}\n_Tap /sector to drill into any sector_\n━━━━━━━━━━━━━━━━━━━")
 
 
-def build_message(gainers, losers, breadth, date_label, time_label=None, sector=None, nifty_change=None):
+def build_message(gainers, losers, breadth, date_label, time_label=None, sector=None, nifty_change=None, title=None):
     time_str = f" at {time_label}" if time_label else ""
-    sector_label = SECTOR_LABELS.get(sector, "All FnO") if sector else "All FnO"
+    sector_label = title or (SECTOR_LABELS.get(sector, "All FnO") if sector else "All FnO")
     adv = breadth.get("advances", 0)
     dec = breadth.get("declines", 0)
     unc = breadth.get("unchanged", 0)
@@ -405,6 +452,13 @@ def webhook():
             gainers, losers, breadth, top_g_all, top_l_all = get_nifty50_data()
             send_msg(chat_id, build_nifty50_message(gainers, losers, breadth, top_g_all, top_l_all, today))
 
+        elif text_lower == "/niftymovers":
+            send_msg(chat_id, "⏳ Fetching live Nifty 50 movers...")
+            today = datetime.datetime.now(IST).strftime("%d %b %Y")
+            gainers, losers, breadth, nifty_change = get_nifty50_movers()
+            send_msg(chat_id, build_message(gainers, losers, breadth, date_label=today,
+                     nifty_change=nifty_change, title="Nifty 50"))
+
         elif text_lower == "/sectors":
             send_msg(chat_id, "⏳ Fetching all sectors snapshot...")
             today = datetime.datetime.now(IST).strftime("%d %b %Y")
@@ -416,6 +470,7 @@ def webhook():
                 "📊 `/fno` - Today live top 10\n"
                 "📅 `/fno 29-Apr 9:25` - Any date at time\n"
                 "📊 `/nifty50` - Nifty 50 snapshot\n"
+                "📊 `/niftymovers` - Nifty 50 top 10 gainers/losers\n"
                 "📈 `/sectors` - All sectors snapshot\n"
                 "🏷️ `/sector` - Browse by sector\n"
                 "🏷️ `/sector bank 29-Apr 9:25` - Sector on any date\n\n"

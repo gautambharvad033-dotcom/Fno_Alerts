@@ -217,20 +217,58 @@ def fetch_nse_index(index_name, attempts=2):
     raise Exception(f"NSE fetch failed for {index_name}: {last_err}")
 
 
+NIFTY50_FALLBACK = {
+    "ADANIENT", "ADANIPORTS", "APOLLOHOSP", "ASIANPAINT", "AXISBANK", "BAJAJ-AUTO", "BAJFINANCE", "BAJAJFINSV",
+    "BEL", "BHARTIARTL", "CIPLA", "COALINDIA", "DRREDDY", "EICHERMOT", "ETERNAL", "GRASIM", "HCLTECH",
+    "HDFCBANK", "HDFCLIFE", "HINDALCO", "HINDUNILVR", "ICICIBANK", "INDIGO", "INFY", "ITC", "JIOFIN",
+    "JSWSTEEL", "KOTAKBANK", "LT", "M&M", "MARUTI", "MAXHEALTH", "NESTLEIND", "NTPC", "ONGC", "POWERGRID",
+    "RELIANCE", "SBILIFE", "SBIN", "SHRIRAMFIN", "SUNPHARMA", "TATACONSUM", "TMPV", "TATASTEEL", "TCS",
+    "TECHM", "TITAN", "TRENT", "ULTRACEMCO", "WIPRO",
+}
+
+
+def get_nifty50_rows():
+    """Returns (stocks, nifty_change, source). stocks = [(symbol, ltp, pChange)].
+    Tries NSE's NIFTY 50 feed first; if that fails (e.g. 404), falls back to the F&O feed
+    (which /fno already uses) filtered to NIFTY50_FALLBACK."""
+    try:
+        stocks, nifty_change = [], None
+        for s in fetch_nse_index("NIFTY 50", attempts=1):
+            symbol = s.get("symbol", "")
+            if symbol == "NIFTY 50":
+                nifty_change = s.get("pChange", 0)
+                continue
+            stocks.append((symbol, s.get("lastPrice", 0), s.get("pChange", 0)))
+        if stocks:
+            return stocks, nifty_change, "primary"
+    except Exception as e:
+        print(f"Nifty 50 primary feed failed: {e}")
+    try:
+        data = fetch_nse_index("SECURITIES IN F&O")
+    except Exception as e:
+        raise Exception(f"Both NSE feeds failed. {e}")
+    stocks = [(s.get("symbol"), s.get("lastPrice", 0), s.get("pChange", 0))
+              for s in data if s.get("symbol") in NIFTY50_FALLBACK]
+    if not stocks:
+        raise Exception("Fallback feed had no Nifty 50 stocks")
+    nifty_change = None
+    try:
+        hdrs = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "Referer": "https://www.nseindia.com", "Accept": "application/json"}
+        session = requests.Session()
+        session.get("https://www.nseindia.com", headers=hdrs, timeout=6)
+        r = session.get("https://www.nseindia.com/api/allIndices", headers=hdrs, timeout=6)
+        for idx in r.json().get("data", []):
+            if idx.get("index") == "NIFTY 50":
+                nifty_change = idx.get("percentChange")
+                break
+    except Exception as e:
+        print(f"allIndices failed: {e}")
+    return stocks, nifty_change, "fallback"
+
+
 def get_nifty50_data():
-    stocks = fetch_nse_index("NIFTY 50")
-    all_stocks = []
-    nifty_change = 0
-    for s in stocks:
-        symbol = s.get("symbol", "")
-        ltp = s.get("lastPrice", 0)
-        change_pct = s.get("pChange", 0)
-        if symbol == "NIFTY 50":
-            nifty_change = change_pct
-            continue
-        all_stocks.append((symbol, ltp, change_pct))
-    if not all_stocks:
-        raise Exception("No Nifty 50 stocks in NSE response")
+    stocks, nifty_change, _ = get_nifty50_rows()
+    all_stocks = stocks
     advances = sum(1 for _, _, c in all_stocks if c > 0)
     declines = sum(1 for _, _, c in all_stocks if c < 0)
     unchanged = len(all_stocks) - advances - declines
@@ -245,17 +283,8 @@ def get_nifty50_data():
 
 
 def get_nifty50_movers():
-    """Live Nifty 50 movers in the same shape as get_movers(): (gainers, losers, breadth, nifty_change)."""
-    all_stocks = []
-    nifty_change = None
-    for s in fetch_nse_index("NIFTY 50"):
-        symbol = s.get("symbol", "")
-        if symbol == "NIFTY 50":
-            nifty_change = s.get("pChange", 0)
-            continue
-        all_stocks.append((symbol, s.get("lastPrice", 0), s.get("pChange", 0)))
-    if not all_stocks:
-        raise Exception("No Nifty 50 stocks in NSE response")
+    """Same shape as get_movers(): (gainers, losers, breadth, nifty_change)."""
+    all_stocks, nifty_change, _ = get_nifty50_rows()
     advances = sum(1 for _, _, c in all_stocks if c > 0)
     declines = sum(1 for _, _, c in all_stocks if c < 0)
     unchanged = len(all_stocks) - advances - declines
@@ -336,16 +365,19 @@ def build_nifty50_message(gainers, losers, breadth, top_g_all, top_l_all, date_l
     adv = breadth.get("advances", 0)
     dec = breadth.get("declines", 0)
     unc = breadth.get("unchanged", 0)
-    nifty_change = breadth.get("nifty_change", 0)
+    nifty_change = breadth.get("nifty_change")
     top_g = breadth.get("top_gainer")
     top_l = breadth.get("top_loser")
     verdict = get_verdict(adv, dec)
-    sign = "+" if nifty_change > 0 else ""
-    nifty_emoji = "🟢" if nifty_change > 0 else "🔴"
+    if nifty_change is None:
+        nifty_text, nifty_emoji = "n/a", "⚪"
+    else:
+        nifty_text = f"{'+' if nifty_change > 0 else ''}{nifty_change:.2f}%"
+        nifty_emoji = "🟢" if nifty_change > 0 else "🔴"
     top_g_line = f"🏆 Top Gainer: {top_g[0]} +{top_g[2]:.2f}%\n" if top_g else ""
     top_l_line = f"💀 Top Loser:  {top_l[0]} {top_l[2]:.2f}%\n" if top_l else ""
     return (f"━━━━━━━━━━━━━━━━━━━\n📊 *Nifty 50 Snapshot*\n📅 {date_label}\n━━━━━━━━━━━━━━━━━━━\n\n"
-            f"{nifty_emoji} *Nifty 50: {sign}{nifty_change:.2f}%*\n"
+            f"{nifty_emoji} *Nifty 50: {nifty_text}*\n"
             f"📈 Advances: {adv}   📉 Declines: {dec}   ➡️ {unc} Unchanged\n"
             f"📊 Ratio: {adv}:{dec}\n{top_g_line}{top_l_line}🎯 Verdict: *{verdict}*\n\n"
             f"━━━━━━━━━━━━━━━━━━━\n✅ *TOP 5 GAINERS (0-3%)* 📈\n{make_table(gainers, True)}\n"

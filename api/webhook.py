@@ -54,7 +54,7 @@ FNO_SYMBOLS = [
     "YESBANK", "ZYDUSLIFE",
 ]
 
-YAHOO_SPECIAL = {"BAJAJ-AUTO": "BAJAJ-AUTO.NS", "NAM-INDIA": "NAM-INDIA.NS", "360ONE": "360ONE.NS", "M&M": "M%26M.NS", "GVT&D": "GVT%26D.NS"}
+YAHOO_SPECIAL = {"BAJAJ-AUTO": "BAJAJ-AUTO.NS", "NAM-INDIA": "NAM-INDIA.NS", "360ONE": "360ONE.NS", "M&M": "M%26M.NS", "GVT&D": "GVT%26D.NS", "^NSEI": "%5ENSEI"}
 
 SECTOR_LABELS = {
     "BANK": "🏦 Bank", "IT": "💻 IT", "AUTO": "🚗 Auto", "PHARMA": "💊 Pharma", "FMCG": "🛒 FMCG",
@@ -108,7 +108,7 @@ def get_price_at_time_yahoo(symbol, date_obj, time_obj):
         return None, None
 
 
-def get_movers(symbols, date_obj=None, time_obj=None, live=False):
+def get_movers(symbols, date_obj=None, time_obj=None, live=False, workers=1):
     all_stocks = []
     if live:
         session = requests.Session()
@@ -127,8 +127,13 @@ def get_movers(symbols, date_obj=None, time_obj=None, live=False):
         except Exception as e:
             print(f"Live API error: {e}")
     else:
-        for symbol in symbols:
-            ltp, chg = get_price_at_time_yahoo(symbol, date_obj, time_obj)
+        symbols = list(symbols)
+        if workers > 1:
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                prices = list(ex.map(lambda sym: get_price_at_time_yahoo(sym, date_obj, time_obj), symbols))
+        else:
+            prices = [get_price_at_time_yahoo(sym, date_obj, time_obj) for sym in symbols]
+        for symbol, (ltp, chg) in zip(symbols, prices):
             if ltp is not None:
                 all_stocks.append((symbol, ltp, chg))
 
@@ -510,12 +515,30 @@ def webhook():
             gainers, losers, breadth, top_g_all, top_l_all = get_nifty50_data()
             send_msg(chat_id, build_nifty50_message(gainers, losers, breadth, top_g_all, top_l_all, today))
 
-        elif text_lower == "/niftymovers":
-            send_msg(chat_id, "⏳ Fetching live Nifty 50 movers...")
-            today = datetime.datetime.now(IST).strftime("%d %b %Y")
-            gainers, losers, breadth, nifty_change = get_nifty50_movers()
-            send_msg(chat_id, build_message(gainers, losers, breadth, date_label=today,
-                     nifty_change=nifty_change, title="Nifty 50"))
+        elif text_lower.startswith("/niftymovers"):
+            parts = full_text.split(maxsplit=1)
+            args = parts[1].strip() if len(parts) > 1 else ""
+            if not args:
+                send_msg(chat_id, "⏳ Fetching live Nifty 50 movers...")
+                today = datetime.datetime.now(IST).strftime("%d %b %Y")
+                gainers, losers, breadth, nifty_change = get_nifty50_movers()
+                send_msg(chat_id, build_message(gainers, losers, breadth, date_label=today,
+                         nifty_change=nifty_change, title="Nifty 50"))
+            else:
+                date_obj, time_obj = parse_input(args)
+                date_label = date_obj.strftime("%d %b %Y")
+                time_obj = time_obj or datetime.time(15, 30)
+                time_label = time_obj.strftime("%I:%M %p")
+                send_msg(chat_id, f"⏳ Fetching Nifty 50 for *{date_label}* at *{time_label}*...")
+                gainers, losers, breadth = get_movers(sorted(NIFTY50_FALLBACK), date_obj=date_obj,
+                                                      time_obj=time_obj, workers=20)
+                if breadth["total"] == 0:
+                    send_msg(chat_id, f"No data for {date_label} at {time_label}. Market may have been closed, "
+                                      f"or the date is too old for 1-minute data.")
+                else:
+                    _, nifty_chg = get_price_at_time_yahoo("^NSEI", date_obj, time_obj)
+                    send_msg(chat_id, build_message(gainers, losers, breadth, date_label=date_label,
+                             time_label=time_label, nifty_change=nifty_chg, title="Nifty 50"))
 
         elif text_lower == "/sectors":
             send_msg(chat_id, "⏳ Fetching all sectors snapshot...")
@@ -528,7 +551,8 @@ def webhook():
                 "📊 `/fno` - Today live top 10\n"
                 "📅 `/fno 29-Apr 9:25` - Any date at time\n"
                 "📊 `/nifty50` - Nifty 50 snapshot\n"
-                "📊 `/niftymovers` - Nifty 50 top 10 gainers/losers\n"
+                "📊 `/niftymovers` - Nifty 50 live top 10\n"
+                "📅 `/niftymovers 29-Apr 9:25` - Nifty 50 on any date at time\n"
                 "📈 `/sectors` - All sectors snapshot\n"
                 "🏷️ `/sector` - Browse by sector\n"
                 "🏷️ `/sector bank 29-Apr 9:25` - Sector on any date\n\n"

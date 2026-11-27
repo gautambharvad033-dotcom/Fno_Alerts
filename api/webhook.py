@@ -416,28 +416,39 @@ def build_nifty50_message(gainers, losers, breadth, top_g_all, top_l_all, date_l
 
 
 def parse_input(text):
+    """Parse '<date> [<time>]'. Raises ValueError for anything it can't read instead of silently using today."""
     IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
     today = datetime.datetime.now(IST)
-    date_obj = today
-    time_obj = None
     parts = text.strip().split()
-    if parts:
-        for fmt in ["%d-%m-%Y", "%d-%b-%Y", "%d-%b", "%Y-%m-%d"]:
-            try:
-                dt = datetime.datetime.strptime(parts[0], fmt)
-                if fmt == "%d-%b":
-                    dt = dt.replace(year=today.year)
-                date_obj = dt
-                break
-            except Exception:
-                continue
+    if not parts:
+        return today, None
+    date_obj = None
+    date_formats = ["%d-%m-%Y", "%d/%m/%Y", "%d.%m.%Y", "%d-%m-%y", "%d/%m/%y",
+                    "%d-%b-%Y", "%d-%b-%y", "%d-%b", "%d/%m", "%d-%m", "%Y-%m-%d", "%Y/%m/%d"]
+    for fmt in date_formats:
+        try:
+            dt = datetime.datetime.strptime(parts[0], fmt)
+        except ValueError:
+            continue
+        if "%Y" not in fmt and "%y" not in fmt:
+            dt = dt.replace(year=today.year)
+        date_obj = dt
+        break
+    if date_obj is None:
+        raise ValueError(f"Couldn't read the date '{parts[0]}'. Use e.g. 25-11-2026, 25/11/2026 or 25-Nov")
+    if date_obj.date() > today.date():
+        raise ValueError(f"{date_obj.strftime('%d %b %Y')} is in the future")
+    time_obj = None
     if len(parts) >= 2:
-        for fmt in ["%H:%M", "%I:%M"]:
+        time_text = "".join(parts[1:]).upper()
+        for fmt in ["%H:%M", "%I:%M%p", "%I%p"]:
             try:
-                time_obj = datetime.datetime.strptime(parts[1], fmt).time()
+                time_obj = datetime.datetime.strptime(time_text, fmt).time()
                 break
-            except Exception:
+            except ValueError:
                 continue
+        if time_obj is None:
+            raise ValueError(f"Couldn't read the time '{' '.join(parts[1:])}'. Use e.g. 9:45, 9:45 am or 14:30")
     return date_obj, time_obj
 
 

@@ -3,6 +3,7 @@ from flask import Flask, request, jsonify
 import requests
 import datetime
 import time
+from urllib.parse import quote
 
 app = Flask(__name__)
 
@@ -195,14 +196,15 @@ def fetch_nse_index(index_name, attempts=2):
         "Accept-Language": "en-US,en;q=0.9",
         "Referer": "https://www.nseindia.com/market-data/live-equity-market",
     }
-    url = "https://www.nseindia.com/api/equity-stockIndices"
+    # NSE needs spaces as %20 (not "+"), so build the query string by hand
+    url = "https://www.nseindia.com/api/equity-stockIndices?index=" + quote(index_name, safe="")
     last_err = None
     for i in range(attempts):
         try:
             session = requests.Session()
             session.get("https://www.nseindia.com", headers=hdrs, timeout=6)
             session.get("https://www.nseindia.com/market-data/live-equity-market", headers=hdrs, timeout=6)
-            r = session.get(url, params={"index": index_name}, headers=hdrs, timeout=6)
+            r = session.get(url, headers=hdrs, timeout=6)
             if r.status_code != 200:
                 raise Exception(f"HTTP {r.status_code}")
             data = r.json().get("data", [])

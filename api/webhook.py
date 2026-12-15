@@ -2,6 +2,7 @@
 from flask import Flask, request, jsonify
 import requests
 import datetime
+from concurrent.futures import ThreadPoolExecutor
 
 app = Flask(__name__)
 
@@ -105,24 +106,50 @@ def get_price_at_time_yahoo(symbol, date_obj, time_obj):
         return None, None
 
 
+def fetch_live_yahoo():
+    def one(symbol):
+        try:
+            url = f"https://query1.finance.yahoo.com/v8/finance/chart/{get_yahoo_symbol(symbol)}"
+            r = requests.get(url, params={"range": "1d", "interval": "1d"},
+                             headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}, timeout=8)
+            meta = r.json()["chart"]["result"][0]["meta"]
+            ltp = meta.get("regularMarketPrice")
+            prev = meta.get("chartPreviousClose")
+            if ltp is None or not prev:
+                return None
+            return symbol, (round(ltp, 2), round((ltp - prev) / prev * 100, 2))
+        except Exception:
+            return None
+    with ThreadPoolExecutor(max_workers=30) as ex:
+        results = list(ex.map(one, FNO_SYMBOLS))
+    return dict(r for r in results if r)
+
+
+def fetch_live_map():
+    try:
+        session = requests.Session()
+        hdrs = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "Referer": "https://www.nseindia.com", "Accept": "application/json"}
+        session.get("https://www.nseindia.com", headers=hdrs, timeout=6)
+        r = session.get("https://www.nseindia.com/api/equity-stockIndices?index=SECURITIES%20IN%20F%26O", headers=hdrs, timeout=6)
+        rows = r.json().get("data", [])
+        m = {s["symbol"]: (s.get("lastPrice", 0), s.get("pChange", 0))
+             for s in rows if s.get("symbol") and s.get("symbol") != "SECURITIES IN F&O"}
+        if len(m) > 50:
+            return m
+    except Exception as e:
+        print(f"NSE failed: {e}")
+    return fetch_live_yahoo()
+
+
 def get_movers(symbols, date_obj=None, time_obj=None, live=False):
     all_stocks = []
     if live:
-        session = requests.Session()
-        hdrs = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "Referer": "https://www.nseindia.com", "Accept": "application/json"}
-        session.get("https://www.nseindia.com", headers=hdrs, timeout=10)
-        try:
-            r = session.get("https://www.nseindia.com/api/equity-stockIndices?index=SECURITIES%20IN%20F%26O", headers=hdrs, timeout=10)
-            stock_map = {s.get("symbol"): s for s in r.json().get("data", [])}
-            use_symbols = list(stock_map.keys()) if symbols is FNO_SYMBOLS else symbols
-            for symbol in use_symbols:
-                if symbol == "SECURITIES IN F&O":
-                    continue
-                if symbol in stock_map:
-                    s = stock_map[symbol]
-                    all_stocks.append((symbol, s.get("lastPrice", 0), s.get("pChange", 0)))
-        except Exception as e:
-            print(f"Live API error: {e}")
+        live_map = fetch_live_map()
+        use_symbols = list(live_map.keys()) if symbols is FNO_SYMBOLS else symbols
+        for symbol in use_symbols:
+            if symbol in live_map:
+                ltp, chg = live_map[symbol]
+                all_stocks.append((symbol, ltp, chg))
     else:
         for symbol in symbols:
             ltp, chg = get_price_at_time_yahoo(symbol, date_obj, time_obj)
@@ -145,8 +172,8 @@ def get_nifty_change():
     try:
         session = requests.Session()
         hdrs = {"User-Agent": "Mozilla/5.0", "Referer": "https://www.nseindia.com", "Accept": "application/json"}
-        session.get("https://www.nseindia.com", headers=hdrs, timeout=10)
-        r = session.get("https://www.nseindia.com/api/equity-stockIndices?index=NIFTY%2050", headers=hdrs, timeout=10)
+        session.get("https://www.nseindia.com", headers=hdrs, timeout=6)
+        r = session.get("https://www.nseindia.com/api/equity-stockIndices?index=NIFTY%2050", headers=hdrs, timeout=6)
         for s in r.json().get("data", []):
             if s.get("symbol") == "NIFTY 50":
                 return s.get("pChange", 0)
@@ -156,21 +183,16 @@ def get_nifty_change():
 
 
 def get_all_sectors_snapshot():
-    session = requests.Session()
-    hdrs = {"User-Agent": "Mozilla/5.0", "Referer": "https://www.nseindia.com", "Accept": "application/json"}
-    session.get("https://www.nseindia.com", headers=hdrs, timeout=10)
-    try:
-        r = session.get("https://www.nseindia.com/api/equity-stockIndices?index=SECURITIES%20IN%20F%26O", headers=hdrs, timeout=10)
-        stock_map = {s.get("symbol"): s for s in r.json().get("data", [])}
-    except Exception:
+    live_map = fetch_live_map()
+    if not live_map:
         return []
     results = []
     for sector, symbols in SECTOR_STOCKS.items():
         advances = declines = unchanged = count = 0
         total_change = 0
         for symbol in symbols:
-            if symbol in stock_map:
-                chg = stock_map[symbol].get("pChange", 0)
+            if symbol in live_map:
+                chg = live_map[symbol][1]
                 if chg > 0:
                     advances += 1
                 elif chg < 0:
@@ -189,9 +211,9 @@ def get_all_sectors_snapshot():
 def get_nifty50_data():
     session = requests.Session()
     hdrs = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "Referer": "https://www.nseindia.com", "Accept": "application/json"}
-    session.get("https://www.nseindia.com", headers=hdrs, timeout=10)
     try:
-        r = session.get("https://www.nseindia.com/api/equity-stockIndices?index=NIFTY%2050", headers=hdrs, timeout=10)
+        session.get("https://www.nseindia.com", headers=hdrs, timeout=6)
+        r = session.get("https://www.nseindia.com/api/equity-stockIndices?index=NIFTY%2050", headers=hdrs, timeout=6)
         stocks = r.json().get("data", [])
         all_stocks = []
         nifty_change = 0
@@ -245,6 +267,8 @@ def make_table(stocks, is_gainer):
 
 
 def build_sectors_snapshot(sectors_data, date_label):
+    if not sectors_data:
+        return "⚠️ Could not fetch sector data right now. Please try again in a minute."
     lines = ""
     for s in sectors_data:
         label = SECTOR_LABELS.get(s["sector"], s["sector"])
@@ -284,6 +308,8 @@ def build_message(gainers, losers, breadth, date_label, time_label=None, sector=
 
 
 def build_nifty50_message(gainers, losers, breadth, top_g_all, top_l_all, date_label):
+    if not breadth:
+        return "⚠️ Could not fetch Nifty 50 data right now. Please try again in a minute."
     adv = breadth.get("advances", 0)
     dec = breadth.get("declines", 0)
     unc = breadth.get("unchanged", 0)
@@ -367,6 +393,7 @@ def answer_callback(callback_id):
 @app.route("/api/webhook", methods=["GET"])
 def home():
     return "FnO Bot is running! ✅", 200
+
 
 @app.route("/api/webhook", methods=["POST"])
 def webhook():
@@ -477,5 +504,4 @@ def webhook():
             send_msg(chat_id, f"Error: {str(e)}")
 
     return jsonify({"ok": True})
-
-
+    

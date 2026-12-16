@@ -2,11 +2,14 @@
 from flask import Flask, request, jsonify
 import requests
 import datetime
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 app = Flask(__name__)
 
 BOT_TOKEN = "8613392574:AAF83_86w1TGHdYuZF5ZXjwQPJQD8ss7fCM"
+VERSION = "v3-16Dec2026"
+YAHOO_HDRS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
 
 SECTOR_STOCKS = {
     "BANK": ["HDFCBANK","ICICIBANK","SBIN","AXISBANK","KOTAKBANK","BANDHANBNK","FEDERALBNK","IDFCFIRSTB","INDUSINDBK","BANKBARODA","PNB","CANBK","UNIONBANK","INDIANB","RBLBANK","YESBANK","AUBANK","BANKINDIA"],
@@ -106,23 +109,33 @@ def get_price_at_time_yahoo(symbol, date_obj, time_obj):
         return None, None
 
 
-def fetch_live_yahoo():
-    def one(symbol):
-        try:
-            url = f"https://query1.finance.yahoo.com/v8/finance/chart/{get_yahoo_symbol(symbol)}"
-            r = requests.get(url, params={"range": "1d", "interval": "1d"},
-                             headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}, timeout=8)
-            meta = r.json()["chart"]["result"][0]["meta"]
-            ltp = meta.get("regularMarketPrice")
-            prev = meta.get("chartPreviousClose")
-            if ltp is None or not prev:
-                return None
-            return symbol, (round(ltp, 2), round((ltp - prev) / prev * 100, 2))
-        except Exception:
+def yahoo_live_one(symbol):
+    try:
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{get_yahoo_symbol(symbol)}"
+        r = requests.get(url, params={"range": "1d", "interval": "1d"}, headers=YAHOO_HDRS, timeout=8)
+        meta = r.json()["chart"]["result"][0]["meta"]
+        ltp = meta.get("regularMarketPrice")
+        prev = meta.get("chartPreviousClose")
+        if ltp is None or not prev:
             return None
-    with ThreadPoolExecutor(max_workers=30) as ex:
-        results = list(ex.map(one, FNO_SYMBOLS))
-    return dict(r for r in results if r)
+        return symbol, (round(ltp, 2), round((ltp - prev) / prev * 100, 2))
+    except Exception:
+        return None
+
+
+def fetch_live_yahoo():
+    out = {}
+    failed = list(FNO_SYMBOLS)
+    for workers in (15, 5):
+        if not failed:
+            break
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            results = list(ex.map(yahoo_live_one, failed))
+        for res in results:
+            if res:
+                out[res[0]] = res[1]
+        failed = [s for s in failed if s not in out]
+    return out
 
 
 def fetch_live_map():
@@ -135,16 +148,17 @@ def fetch_live_map():
         m = {s["symbol"]: (s.get("lastPrice", 0), s.get("pChange", 0))
              for s in rows if s.get("symbol") and s.get("symbol") != "SECURITIES IN F&O"}
         if len(m) > 50:
-            return m
+            return m, "NSE live"
     except Exception as e:
         print(f"NSE failed: {e}")
-    return fetch_live_yahoo()
+    return fetch_live_yahoo(), "Yahoo (last price / last close)"
 
 
 def get_movers(symbols, date_obj=None, time_obj=None, live=False):
     all_stocks = []
+    source = None
     if live:
-        live_map = fetch_live_map()
+        live_map, source = fetch_live_map()
         use_symbols = list(live_map.keys()) if symbols is FNO_SYMBOLS else symbols
         for symbol in use_symbols:
             if symbol in live_map:
@@ -164,7 +178,8 @@ def get_movers(symbols, date_obj=None, time_obj=None, live=False):
     gainers = sorted([s for s in all_stocks if 0 < s[2] < 3], key=lambda x: x[2], reverse=True)
     losers = sorted([s for s in all_stocks if -3 < s[2] < 0], key=lambda x: x[2])
     breadth = {"advances": advances, "declines": declines, "unchanged": unchanged, "total": len(all_stocks),
-               "top_gainer": all_g[0] if all_g else None, "top_loser": all_l[0] if all_l else None}
+               "top_gainer": all_g[0] if all_g else None, "top_loser": all_l[0] if all_l else None,
+               "source": source}
     return gainers[:10], losers[:10], breadth
 
 
@@ -179,13 +194,23 @@ def get_nifty_change():
                 return s.get("pChange", 0)
     except Exception:
         pass
+    try:
+        r = requests.get("https://query1.finance.yahoo.com/v8/finance/chart/%5ENSEI",
+                         params={"range": "1d", "interval": "1d"}, headers=YAHOO_HDRS, timeout=8)
+        meta = r.json()["chart"]["result"][0]["meta"]
+        ltp = meta.get("regularMarketPrice")
+        prev = meta.get("chartPreviousClose")
+        if ltp and prev:
+            return round((ltp - prev) / prev * 100, 2)
+    except Exception:
+        pass
     return None
 
 
 def get_all_sectors_snapshot():
-    live_map = fetch_live_map()
+    live_map, source = fetch_live_map()
     if not live_map:
-        return []
+        return [], source
     results = []
     for sector, symbols in SECTOR_STOCKS.items():
         advances = declines = unchanged = count = 0
@@ -205,7 +230,7 @@ def get_all_sectors_snapshot():
         results.append({"sector": sector, "advances": advances, "declines": declines,
                         "unchanged": unchanged, "total": count, "avg_change": avg})
     results.sort(key=lambda x: x["avg_change"], reverse=True)
-    return results
+    return results, source
 
 
 def get_nifty50_data():
@@ -266,7 +291,7 @@ def make_table(stocks, is_gainer):
     return lines if stocks else "`  None`\n"
 
 
-def build_sectors_snapshot(sectors_data, date_label):
+def build_sectors_snapshot(sectors_data, date_label, source=None):
     if not sectors_data:
         return "⚠️ Could not fetch sector data right now. Please try again in a minute."
     lines = ""
@@ -277,7 +302,7 @@ def build_sectors_snapshot(sectors_data, date_label):
         sign = "+" if avg > 0 else ""
         lines += f"{emoji} {label:<14}  A:{s['advances']}  D:{s['declines']}  {sign}{avg:.2f}%\n"
     return (f"━━━━━━━━━━━━━━━━━━━\n📊 *Sector Snapshot*\n📅 {date_label}\n━━━━━━━━━━━━━━━━━━━\n\n"
-            f"{lines}\n_Tap /sector to drill into any sector_\n━━━━━━━━━━━━━━━━━━━")
+            f"{lines}\n_Tap /sector to drill into any sector_\n" + (f"_Data: {source}_\n" if source else "") + "━━━━━━━━━━━━━━━━━━━")
 
 
 def build_message(gainers, losers, breadth, date_label, time_label=None, sector=None, nifty_change=None):
@@ -304,7 +329,7 @@ def build_message(gainers, losers, breadth, date_label, time_label=None, sector=
             f"📅 {date_label}{time_str}\n_(0% to 3% move only)_\n━━━━━━━━━━━━━━━━━━━\n\n"
             f"{breadth_section}\n\n━━━━━━━━━━━━━━━━━━━\n✅ *TOP 10 GAINERS* 📈\n"
             f"{make_table(gainers, True)}\n🔴 *TOP 10 LOSERS* 📉\n"
-            f"{make_table(losers, False)}\n━━━━━━━━━━━━━━━━━━━")
+            f"{make_table(losers, False)}\n" + (f"_Data: {breadth.get('source')}_\n" if breadth.get("source") else "") + "━━━━━━━━━━━━━━━━━━━")
 
 
 def build_nifty50_message(gainers, losers, breadth, top_g_all, top_l_all, date_label):
@@ -334,32 +359,75 @@ def build_nifty50_message(gainers, losers, breadth, top_g_all, top_l_all, date_l
 def parse_input(text):
     IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
     today = datetime.datetime.now(IST)
-    date_obj = today
-    time_obj = None
     parts = text.strip().split()
-    if parts:
-        for fmt in ["%d-%m-%Y", "%d-%b-%Y", "%d-%b", "%Y-%m-%d"]:
-            try:
-                dt = datetime.datetime.strptime(parts[0], fmt)
-                if fmt == "%d-%b":
-                    dt = dt.replace(year=today.year)
-                date_obj = dt
-                break
-            except Exception:
-                continue
+    if not parts:
+        raise ValueError("Please give a date, e.g. 15-12-2026 9:40")
+
+    date_str = parts[0].replace("/", "-").replace(".", "-")
+    date_obj = None
+    for fmt in ["%d-%m-%Y", "%d-%m-%y", "%d-%b-%Y", "%d-%b", "%Y-%m-%d"]:
+        try:
+            dt = datetime.datetime.strptime(date_str, fmt)
+            if fmt == "%d-%b":
+                dt = dt.replace(year=today.year)
+            date_obj = dt
+            break
+        except Exception:
+            continue
+    if date_obj is None:
+        raise ValueError("Could not read the date. Use like: 15-12-2026 9:40 am")
+
+    time_obj = None
     if len(parts) >= 2:
-        for fmt in ["%H:%M", "%I:%M"]:
+        time_str = " ".join(parts[1:]).strip().upper().replace(".", "")
+        for fmt in ["%H:%M", "%I:%M %p", "%I:%M%p", "%I %p", "%I%p"]:
             try:
-                time_obj = datetime.datetime.strptime(parts[1], fmt).time()
+                time_obj = datetime.datetime.strptime(time_str, fmt).time()
                 break
             except Exception:
                 continue
+        if time_obj is None:
+            raise ValueError("Could not read the time. Use like: 9:40 am or 14:30")
     return date_obj, time_obj
 
 
 def send_msg(chat_id, text):
     requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
                   data={"chat_id": chat_id, "text": text, "parse_mode": "Markdown"})
+
+
+def send_plain(chat_id, text):
+    requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+                  data={"chat_id": chat_id, "text": text})
+
+
+def run_debug():
+    lines = [f"DEBUG  {VERSION}"]
+    r = None
+    try:
+        session = requests.Session()
+        hdrs = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "Referer": "https://www.nseindia.com", "Accept": "application/json"}
+        session.get("https://www.nseindia.com", headers=hdrs, timeout=6)
+        r = session.get("https://www.nseindia.com/api/equity-stockIndices?index=SECURITIES%20IN%20F%26O", headers=hdrs, timeout=6)
+        rows = r.json().get("data", [])
+        lines.append(f"NSE: HTTP {r.status_code}, {len(rows)} rows")
+    except Exception as e:
+        code = r.status_code if r is not None else "none"
+        lines.append(f"NSE: FAILED (HTTP {code}) {str(e)[:100]}")
+    r = None
+    try:
+        url = "https://query1.finance.yahoo.com/v8/finance/chart/RELIANCE.NS"
+        r = requests.get(url, params={"range": "1d", "interval": "1d"}, headers=YAHOO_HDRS, timeout=8)
+        meta = r.json()["chart"]["result"][0]["meta"]
+        lines.append(f"Yahoo RELIANCE: HTTP {r.status_code}, price {meta.get('regularMarketPrice')}, prev {meta.get('chartPreviousClose')}")
+    except Exception as e:
+        code = r.status_code if r is not None else "none"
+        lines.append(f"Yahoo RELIANCE: FAILED (HTTP {code}) {str(e)[:100]}")
+    t0 = time.time()
+    ym = fetch_live_yahoo()
+    lines.append(f"Yahoo full fetch: {len(ym)}/{len(FNO_SYMBOLS)} stocks in {time.time() - t0:.1f}s")
+    lines.append(f"Stocks in list: {len(FNO_SYMBOLS)}")
+    return "\n".join(lines)
 
 
 def send_buttons(chat_id, text, buttons):
@@ -434,7 +502,12 @@ def webhook():
         elif text_lower == "/sectors":
             send_msg(chat_id, "⏳ Fetching all sectors snapshot...")
             today = datetime.datetime.now(IST).strftime("%d %b %Y")
-            send_msg(chat_id, build_sectors_snapshot(get_all_sectors_snapshot(), today))
+            sectors_data, source = get_all_sectors_snapshot()
+            send_msg(chat_id, build_sectors_snapshot(sectors_data, today, source))
+
+        elif text_lower == "/debug":
+            send_plain(chat_id, "Running diagnostics...")
+            send_plain(chat_id, run_debug())
 
         elif text_lower == "/start":
             send_msg(chat_id,
@@ -443,6 +516,7 @@ def webhook():
                 "📅 `/fno 29-Apr 9:25` - Any date at time\n"
                 "📊 `/nifty50` - Nifty 50 snapshot\n"
                 "📈 `/sectors` - All sectors snapshot\n"
+                "🛠 `/debug` - Check data sources\n"
                 "🏷️ `/sector` - Browse by sector\n"
                 "🏷️ `/sector bank 29-Apr 9:25` - Sector on any date\n\n"
                 "⏰ Auto alert every weekday at 9:25 AM IST\n"
@@ -501,7 +575,6 @@ def webhook():
     except Exception as e:
         print(f"Error: {e}")
         if chat_id:
-            send_msg(chat_id, f"Error: {str(e)}")
+            send_plain(chat_id, f"Error: {str(e)}")
 
     return jsonify({"ok": True})
-    

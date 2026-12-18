@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 app = Flask(__name__)
 
 BOT_TOKEN = "8613392574:AAF83_86w1TGHdYuZF5ZXjwQPJQD8ss7fCM"
-VERSION = "v4-17Dec2026"
+VERSION = "v5-open-based"
 YAHOO_HDRS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
 
 SECTOR_STOCKS = {
@@ -67,6 +67,17 @@ def get_yahoo_symbol(symbol):
     return YAHOO_SPECIAL.get(symbol, f"{symbol}.NS")
 
 
+def open_change(row):
+    try:
+        ltp = float(str(row.get("lastPrice", 0)).replace(",", ""))
+        op = float(str(row.get("open", 0)).replace(",", ""))
+    except Exception:
+        return None
+    if ltp > 0 and op > 0:
+        return ltp, round((ltp - op) / op * 100, 2)
+    return None
+
+
 def get_price_at_time_yahoo(symbol, date_obj, time_obj):
     try:
         yahoo_symbol = get_yahoo_symbol(symbol)
@@ -81,9 +92,13 @@ def get_price_at_time_yahoo(symbol, date_obj, time_obj):
         if not result:
             return None, None
         timestamps = result[0].get("timestamp", [])
-        closes = result[0].get("indicators", {}).get("quote", [{}])[0].get("close", [])
-        prev_close = result[0].get("meta", {}).get("chartPreviousClose", None)
-        if not timestamps or not closes or prev_close is None:
+        quote = result[0].get("indicators", {}).get("quote", [{}])[0]
+        closes = quote.get("close", [])
+        opens = quote.get("open", [])
+        if not timestamps or not closes or not opens:
+            return None, None
+        day_open = next((o for o in opens if o), None)
+        if not day_open:
             return None, None
         hour = time_obj.hour
         minute = time_obj.minute
@@ -102,7 +117,7 @@ def get_price_at_time_yahoo(symbol, date_obj, time_obj):
         if best_idx is None:
             return None, None
         ltp = closes[best_idx]
-        change_pct = ((ltp - prev_close) / prev_close) * 100
+        change_pct = ((ltp - day_open) / day_open) * 100
         return round(ltp, 2), round(change_pct, 2)
     except Exception as e:
         print(f"Error {symbol}: {e}")
@@ -113,12 +128,13 @@ def yahoo_live_one(symbol):
     try:
         url = f"https://query1.finance.yahoo.com/v8/finance/chart/{get_yahoo_symbol(symbol)}"
         r = requests.get(url, params={"range": "1d", "interval": "1d"}, headers=YAHOO_HDRS, timeout=8)
-        meta = r.json()["chart"]["result"][0]["meta"]
-        ltp = meta.get("regularMarketPrice")
-        prev = meta.get("chartPreviousClose")
-        if ltp is None or not prev:
+        res = r.json()["chart"]["result"][0]
+        ltp = res["meta"].get("regularMarketPrice")
+        opens = res.get("indicators", {}).get("quote", [{}])[0].get("open", [])
+        day_open = next((o for o in reversed(opens) if o), None)
+        if ltp is None or not day_open:
             return None
-        return symbol, (round(ltp, 2), round((ltp - prev) / prev * 100, 2))
+        return symbol, (round(ltp, 2), round((ltp - day_open) / day_open * 100, 2))
     except Exception:
         return None
 
@@ -145,13 +161,19 @@ def fetch_live_map():
         session.get("https://www.nseindia.com", headers=hdrs, timeout=6)
         r = session.get("https://www.nseindia.com/api/equity-stockIndices?index=SECURITIES%20IN%20F%26O", headers=hdrs, timeout=6)
         rows = r.json().get("data", [])
-        m = {s["symbol"]: (s.get("lastPrice", 0), s.get("pChange", 0))
-             for s in rows if s.get("symbol") and s.get("symbol") != "SECURITIES IN F&O"}
+        m = {}
+        for s in rows:
+            sym = s.get("symbol")
+            if not sym or sym == "SECURITIES IN F&O":
+                continue
+            oc = open_change(s)
+            if oc:
+                m[sym] = oc
         if len(m) > 50:
             return m, "NSE live"
     except Exception as e:
         print(f"NSE failed: {e}")
-    return fetch_live_yahoo(), "Yahoo (last price / last close)"
+    return fetch_live_yahoo(), "Yahoo (latest price)"
 
 
 def get_cash_market_breadth():
@@ -217,17 +239,20 @@ def get_nifty_change():
         r = session.get("https://www.nseindia.com/api/equity-stockIndices?index=NIFTY%2050", headers=hdrs, timeout=6)
         for s in r.json().get("data", []):
             if s.get("symbol") == "NIFTY 50":
-                return s.get("pChange", 0)
+                oc = open_change(s)
+                if oc:
+                    return oc[1]
     except Exception:
         pass
     try:
         r = requests.get("https://query1.finance.yahoo.com/v8/finance/chart/%5ENSEI",
                          params={"range": "1d", "interval": "1d"}, headers=YAHOO_HDRS, timeout=8)
-        meta = r.json()["chart"]["result"][0]["meta"]
-        ltp = meta.get("regularMarketPrice")
-        prev = meta.get("chartPreviousClose")
-        if ltp and prev:
-            return round((ltp - prev) / prev * 100, 2)
+        res = r.json()["chart"]["result"][0]
+        ltp = res["meta"].get("regularMarketPrice")
+        opens = res.get("indicators", {}).get("quote", [{}])[0].get("open", [])
+        day_open = next((o for o in reversed(opens) if o), None)
+        if ltp and day_open:
+            return round((ltp - day_open) / day_open * 100, 2)
     except Exception:
         pass
     return None
@@ -270,8 +295,10 @@ def get_nifty50_data():
         nifty_change = 0
         for s in stocks:
             symbol = s.get("symbol", "")
-            ltp = s.get("lastPrice", 0)
-            change_pct = s.get("pChange", 0)
+            oc = open_change(s)
+            if oc is None:
+                continue
+            ltp, change_pct = oc
             if symbol == "NIFTY 50":
                 nifty_change = change_pct
                 continue
@@ -327,7 +354,7 @@ def build_sectors_snapshot(sectors_data, date_label, source=None):
         emoji = "🟢" if avg > 0 else "🔴"
         sign = "+" if avg > 0 else ""
         lines += f"{emoji} {label:<14}  A:{s['advances']}  D:{s['declines']}  {sign}{avg:.2f}%\n"
-    return (f"━━━━━━━━━━━━━━━━━━━\n📊 *Sector Snapshot*\n📅 {date_label}\n━━━━━━━━━━━━━━━━━━━\n\n"
+    return (f"━━━━━━━━━━━━━━━━━━━\n📊 *Sector Snapshot*\n📅 {date_label}\n_(% change from open)_\n━━━━━━━━━━━━━━━━━━━\n\n"
             f"{lines}\n_Tap /sector to drill into any sector_\n" + (f"_Data: {source}_\n" if source else "") + "━━━━━━━━━━━━━━━━━━━")
 
 
@@ -345,13 +372,13 @@ def build_message(gainers, losers, breadth, date_label, time_label=None, sector=
     if nifty_change is not None:
         sign = "+" if nifty_change > 0 else ""
         emoji = "🟢" if nifty_change > 0 else "🔴"
-        nifty_line = f"{emoji} Nifty: {sign}{nifty_change:.2f}%\n"
+        nifty_line = f"{emoji} Nifty (from open): {sign}{nifty_change:.2f}%\n"
     top_g_line = f"🏆 Top Gainer: {top_g[0]} +{top_g[2]:.2f}%\n" if top_g else ""
     top_l_line = f"💀 Top Loser:  {top_l[0]} {top_l[2]:.2f}%\n" if top_l else ""
     cash = breadth.get("cash")
     cash_line = ""
     if cash:
-        cash_line = (f"💵 *Cash market* ({cash['index'].title()})\n"
+        cash_line = (f"💵 *Cash market* ({cash['index'].title()}, vs prev close)\n"
                      f"📈 Advances: {cash['advances']}   📉 Declines: {cash['declines']}   ➡️ {cash['unchanged']} Unchanged\n")
     elif breadth.get("cash_note"):
         cash_line = f"💵 Cash market: {breadth['cash_note']}\n"
@@ -360,7 +387,7 @@ def build_message(gainers, losers, breadth, date_label, time_label=None, sector=
                        f"{cash_line}"
                        f"📊 Ratio: {adv}:{dec}\n{top_g_line}{top_l_line}🎯 Verdict: *{verdict}*")
     return (f"━━━━━━━━━━━━━━━━━━━\n📊 *{sector_label} — Top 10 Movers*\n"
-            f"📅 {date_label}{time_str}\n_(0% to 3% move only)_\n━━━━━━━━━━━━━━━━━━━\n\n"
+            f"📅 {date_label}{time_str}\n_(0% to 3% move from open)_\n━━━━━━━━━━━━━━━━━━━\n\n"
             f"{breadth_section}\n\n━━━━━━━━━━━━━━━━━━━\n✅ *TOP 10 GAINERS* 📈\n"
             f"{make_table(gainers, True)}\n🔴 *TOP 10 LOSERS* 📉\n"
             f"{make_table(losers, False)}\n" + (f"_Data: {breadth.get('source')}_\n" if breadth.get("source") else "") + "━━━━━━━━━━━━━━━━━━━")
@@ -380,7 +407,7 @@ def build_nifty50_message(gainers, losers, breadth, top_g_all, top_l_all, date_l
     nifty_emoji = "🟢" if nifty_change > 0 else "🔴"
     top_g_line = f"🏆 Top Gainer: {top_g[0]} +{top_g[2]:.2f}%\n" if top_g else ""
     top_l_line = f"💀 Top Loser:  {top_l[0]} {top_l[2]:.2f}%\n" if top_l else ""
-    return (f"━━━━━━━━━━━━━━━━━━━\n📊 *Nifty 50 Snapshot*\n📅 {date_label}\n━━━━━━━━━━━━━━━━━━━\n\n"
+    return (f"━━━━━━━━━━━━━━━━━━━\n📊 *Nifty 50 Snapshot*\n📅 {date_label}\n_(% change from open)_\n━━━━━━━━━━━━━━━━━━━\n\n"
             f"{nifty_emoji} *Nifty 50: {sign}{nifty_change:.2f}%*\n"
             f"📈 Advances: {adv}   📉 Declines: {dec}   ➡️ {unc} Unchanged\n"
             f"📊 Ratio: {adv}:{dec}\n{top_g_line}{top_l_line}🎯 Verdict: *{verdict}*\n\n"
@@ -444,7 +471,8 @@ def run_debug():
         session.get("https://www.nseindia.com", headers=hdrs, timeout=6)
         r = session.get("https://www.nseindia.com/api/equity-stockIndices?index=SECURITIES%20IN%20F%26O", headers=hdrs, timeout=6)
         rows = r.json().get("data", [])
-        lines.append(f"NSE: HTTP {r.status_code}, {len(rows)} rows")
+        with_open = sum(1 for x in rows if open_change(x))
+        lines.append(f"NSE: HTTP {r.status_code}, {len(rows)} rows, {with_open} with open price")
     except Exception as e:
         code = r.status_code if r is not None else "none"
         lines.append(f"NSE: FAILED (HTTP {code}) {str(e)[:100]}")
@@ -467,8 +495,9 @@ def run_debug():
     try:
         url = "https://query1.finance.yahoo.com/v8/finance/chart/RELIANCE.NS"
         r = requests.get(url, params={"range": "1d", "interval": "1d"}, headers=YAHOO_HDRS, timeout=8)
-        meta = r.json()["chart"]["result"][0]["meta"]
-        lines.append(f"Yahoo RELIANCE: HTTP {r.status_code}, price {meta.get('regularMarketPrice')}, prev {meta.get('chartPreviousClose')}")
+        res = r.json()["chart"]["result"][0]
+        opens = res.get("indicators", {}).get("quote", [{}])[0].get("open", [])
+        lines.append(f"Yahoo RELIANCE: HTTP {r.status_code}, price {res['meta'].get('regularMarketPrice')}, open {opens}")
     except Exception as e:
         code = r.status_code if r is not None else "none"
         lines.append(f"Yahoo RELIANCE: FAILED (HTTP {code}) {str(e)[:100]}")
@@ -626,4 +655,4 @@ def webhook():
         if chat_id:
             send_plain(chat_id, f"Error: {str(e)}")
 
-    return jsonify({"ok": True}
+    return jsonify({"ok": True})

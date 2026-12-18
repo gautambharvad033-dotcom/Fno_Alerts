@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 app = Flask(__name__)
 
 BOT_TOKEN = "8613392574:AAF83_86w1TGHdYuZF5ZXjwQPJQD8ss7fCM"
-VERSION = "v3-16Dec2026"
+VERSION = "v4-17Dec2026"
 YAHOO_HDRS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
 
 SECTOR_STOCKS = {
@@ -154,6 +154,23 @@ def fetch_live_map():
     return fetch_live_yahoo(), "Yahoo (last price / last close)"
 
 
+def get_cash_market_breadth():
+    try:
+        session = requests.Session()
+        hdrs = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "Referer": "https://www.nseindia.com", "Accept": "application/json"}
+        session.get("https://www.nseindia.com", headers=hdrs, timeout=6)
+        r = session.get("https://www.nseindia.com/api/allIndices", headers=hdrs, timeout=6)
+        by_name = {row.get("index"): row for row in r.json().get("data", [])}
+        for name in ("NIFTY TOTAL MARKET", "NIFTY 500"):
+            row = by_name.get(name)
+            if row and row.get("advances") is not None and row.get("declines") is not None:
+                return {"index": name, "advances": int(row["advances"]),
+                        "declines": int(row["declines"]), "unchanged": int(row.get("unchanged") or 0)}
+    except Exception as e:
+        print(f"Cash market failed: {e}")
+    return None
+
+
 def get_movers(symbols, date_obj=None, time_obj=None, live=False):
     all_stocks = []
     source = None
@@ -180,6 +197,15 @@ def get_movers(symbols, date_obj=None, time_obj=None, live=False):
     breadth = {"advances": advances, "declines": declines, "unchanged": unchanged, "total": len(all_stocks),
                "top_gainer": all_g[0] if all_g else None, "top_loser": all_l[0] if all_l else None,
                "source": source}
+    if symbols is FNO_SYMBOLS:
+        if live:
+            cash = get_cash_market_breadth() if source == "NSE live" else None
+            if cash:
+                breadth["cash"] = cash
+            else:
+                breadth["cash_note"] = "unavailable right now"
+        else:
+            breadth["cash_note"] = "n/a for past dates"
     return gainers[:10], losers[:10], breadth
 
 
@@ -322,8 +348,16 @@ def build_message(gainers, losers, breadth, date_label, time_label=None, sector=
         nifty_line = f"{emoji} Nifty: {sign}{nifty_change:.2f}%\n"
     top_g_line = f"🏆 Top Gainer: {top_g[0]} +{top_g[2]:.2f}%\n" if top_g else ""
     top_l_line = f"💀 Top Loser:  {top_l[0]} {top_l[2]:.2f}%\n" if top_l else ""
+    cash = breadth.get("cash")
+    cash_line = ""
+    if cash:
+        cash_line = (f"💵 *Cash market* ({cash['index'].title()})\n"
+                     f"📈 Advances: {cash['advances']}   📉 Declines: {cash['declines']}   ➡️ {cash['unchanged']} Unchanged\n")
+    elif breadth.get("cash_note"):
+        cash_line = f"💵 Cash market: {breadth['cash_note']}\n"
     breadth_section = (f"📊 *{sector_label} Breadth* ({total} stocks)\n{nifty_line}"
                        f"📈 Advances: {adv}   📉 Declines: {dec}   ➡️ {unc} Unchanged\n"
+                       f"{cash_line}"
                        f"📊 Ratio: {adv}:{dec}\n{top_g_line}{top_l_line}🎯 Verdict: *{verdict}*")
     return (f"━━━━━━━━━━━━━━━━━━━\n📊 *{sector_label} — Top 10 Movers*\n"
             f"📅 {date_label}{time_str}\n_(0% to 3% move only)_\n━━━━━━━━━━━━━━━━━━━\n\n"
@@ -414,6 +448,21 @@ def run_debug():
     except Exception as e:
         code = r.status_code if r is not None else "none"
         lines.append(f"NSE: FAILED (HTTP {code}) {str(e)[:100]}")
+    r = None
+    try:
+        session = requests.Session()
+        hdrs = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "Referer": "https://www.nseindia.com", "Accept": "application/json"}
+        session.get("https://www.nseindia.com", headers=hdrs, timeout=6)
+        r = session.get("https://www.nseindia.com/api/allIndices", headers=hdrs, timeout=6)
+        by_name = {row.get("index"): row for row in r.json().get("data", [])}
+        row = by_name.get("NIFTY TOTAL MARKET") or by_name.get("NIFTY 500")
+        if row:
+            lines.append(f"Cash mkt: {row.get('index')} adv {row.get('advances')} dec {row.get('declines')} unch {row.get('unchanged')}")
+        else:
+            lines.append(f"Cash mkt: HTTP {r.status_code}, indices found {len(by_name)}, no broad index")
+    except Exception as e:
+        code = r.status_code if r is not None else "none"
+        lines.append(f"Cash mkt: FAILED (HTTP {code}) {str(e)[:100]}")
     r = None
     try:
         url = "https://query1.finance.yahoo.com/v8/finance/chart/RELIANCE.NS"
@@ -577,4 +626,4 @@ def webhook():
         if chat_id:
             send_plain(chat_id, f"Error: {str(e)}")
 
-    return jsonify({"ok": True})
+    return jsonify({"ok": True}
